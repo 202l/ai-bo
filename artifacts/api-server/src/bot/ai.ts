@@ -24,6 +24,7 @@ export const openai = new OpenAI({
 });
 
 export interface Scene {
+  narration: string;
   caption: string;
   imagePrompt: string;
 }
@@ -51,16 +52,22 @@ Return ONLY a JSON object matching exactly this shape:
   "title": "string, max 60 chars",
   "hook": "string, max 80 chars, the on-screen hook line for the first scene",
   "scenes": [
-    { "caption": "string, the on-screen text for this scene, MAX 90 chars, punchy", "imagePrompt": "string, vivid cinematic visual description, vertical 9:16, no on-screen text" }
+    {
+      "narration": "string, the spoken voiceover for this scene, ONE OR TWO short sentences, 8-22 words, conversational, no emojis, no stage directions, just the words to be read aloud",
+      "caption": "string, the on-screen text for this scene, MAX 80 chars, punchy short version of the narration",
+      "imagePrompt": "string, vivid cinematic visual description, vertical 9:16, no on-screen text"
+    }
   ],
   "socialCaption": "string, the social caption with 3-5 hashtags"
 }
 
 Requirements:
 - Exactly 5 scenes.
-- Each caption is short on-screen text (max 90 chars). No emojis.
+- Narration is the spoken voiceover (8-22 words per scene). When read at a normal pace each scene's narration should take 4-7 seconds.
+- Caption is a short on-screen text version of the narration (max 80 chars).
 - imagePrompt must be vivid, specific, cinematic, and explicitly contain no on-screen text.
 - Tone matches the topic (story, fact, motivation, horror, etc.).
+- No emojis anywhere.
 - No markdown, no code fences. JSON only.`,
       },
     ],
@@ -104,6 +111,32 @@ export async function generateStory(topic: string): Promise<string> {
     throw new Error("Unexpected response from Anthropic");
   }
   return block.text.trim();
+}
+
+export async function generateNarrationAudio(
+  text: string,
+  voice: "alloy" | "echo" | "fable" | "onyx" | "nova" | "shimmer" = "onyx",
+): Promise<Buffer> {
+  const response = await openai.chat.completions.create({
+    model: "gpt-audio",
+    modalities: ["text", "audio"],
+    audio: { voice, format: "wav" },
+    messages: [
+      {
+        role: "system",
+        content:
+          "You are a professional voiceover artist. You read the user's text aloud with energy and clarity, like a viral TikTok narrator. Read the text exactly as written and nothing else.",
+      },
+      {
+        role: "user",
+        content: `Read this aloud verbatim, with natural pacing and emotion: ${text}`,
+      },
+    ],
+  });
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const audioData = (response.choices[0]?.message as any)?.audio?.data ?? "";
+  if (!audioData) throw new Error("TTS returned no audio");
+  return Buffer.from(audioData, "base64");
 }
 
 export async function generateSceneImage(prompt: string): Promise<Buffer> {
