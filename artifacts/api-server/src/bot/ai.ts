@@ -29,11 +29,21 @@ export interface Scene {
   imagePrompt: string;
 }
 
+export type Mood =
+  | "cinematic"
+  | "suspense"
+  | "upbeat"
+  | "calm"
+  | "dramatic"
+  | "mysterious"
+  | "inspiring";
+
 export interface VideoScript {
   title: string;
   hook: string;
   scenes: Scene[];
   socialCaption: string;
+  mood: Mood;
 }
 
 export async function generateVideoScript(topic: string): Promise<VideoScript> {
@@ -58,11 +68,13 @@ Return ONLY a JSON object matching exactly this shape:
       "imagePrompt": "string, vivid cinematic visual description, vertical 9:16, no on-screen text"
     }
   ],
-  "socialCaption": "string, the social caption with 3-5 hashtags"
+  "socialCaption": "string, the social caption with 3-5 hashtags",
+  "mood": "one of: cinematic | suspense | upbeat | calm | dramatic | mysterious | inspiring"
 }
 
 Requirements:
 - Exactly 5 scenes.
+- Mood describes the overall emotional tone for background music selection.
 - Narration is the spoken voiceover (8-22 words per scene). When read at a normal pace each scene's narration should take 4-7 seconds.
 - Caption is a short on-screen text version of the narration (max 80 chars).
 - imagePrompt must be vivid, specific, cinematic, and explicitly contain no on-screen text.

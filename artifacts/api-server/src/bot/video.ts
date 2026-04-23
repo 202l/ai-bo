@@ -7,6 +7,7 @@ import { logger } from "../lib/logger";
 import {
   generateNarrationAudio,
   generateSceneImage,
+  type Mood,
   type VideoScript,
 } from "./ai";
 
@@ -14,6 +15,8 @@ const VIDEO_WIDTH = 1080;
 const VIDEO_HEIGHT = 1920;
 const MIN_SCENE_DURATION = 2.5;
 const SCENE_TAIL_PADDING = 0.4;
+
+export type ProgressFn = (message: string) => Promise<void> | void;
 
 async function runFfmpeg(args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -88,6 +91,131 @@ function wrapCaption(text: string, maxCharsPerLine = 22): string {
   return lines.join("\n");
 }
 
+interface MusicProfile {
+  // chord notes in Hz
+  chord: number[];
+  // base loudness multiplier (lower = quieter under voice)
+  level: number;
+  // optional rhythmic pulse (Hz, period in seconds)
+  pulse?: number;
+  // lowpass cutoff
+  lowpass: number;
+}
+
+const MOOD_TO_PROFILE: Record<Mood, MusicProfile> = {
+  // A minor pad
+  cinematic: { chord: [110, 164.81, 220, 261.63], level: 0.07, lowpass: 1800 },
+  // dissonant low drone, slow pulse
+  suspense: {
+    chord: [73.42, 110, 138.59, 220],
+    level: 0.08,
+    pulse: 0.5,
+    lowpass: 900,
+  },
+  // C major triad with rhythmic pulse
+  upbeat: {
+    chord: [130.81, 164.81, 196, 261.63],
+    level: 0.06,
+    pulse: 2,
+    lowpass: 2200,
+  },
+  // soft major add9 pad
+  calm: { chord: [146.83, 220, 277.18, 329.63], level: 0.05, lowpass: 1400 },
+  // big minor chord
+  dramatic: { chord: [82.41, 130.81, 196, 261.63], level: 0.09, lowpass: 1600 },
+  // detuned eerie tone
+  mysterious: {
+    chord: [98, 116.54, 174.61, 233.08],
+    level: 0.07,
+    lowpass: 1200,
+  },
+  // major lift
+  inspiring: {
+    chord: [130.81, 196, 246.94, 329.63],
+    level: 0.06,
+    pulse: 1.5,
+    lowpass: 2400,
+  },
+};
+
+async function generateBackgroundMusic(
+  mood: Mood,
+  durationSeconds: number,
+  outputPath: string,
+): Promise<void> {
+  const profile = MOOD_TO_PROFILE[mood] ?? MOOD_TO_PROFILE.cinematic;
+  const dur = Math.max(2, durationSeconds);
+
+  const sineInputs: string[] = [];
+  for (const freq of profile.chord) {
+    sineInputs.push(
+      "-f",
+      "lavfi",
+      "-t",
+      dur.toString(),
+      "-i",
+      `sine=frequency=${freq}:sample_rate=44100`,
+    );
+  }
+  // soft brown noise bed
+  sineInputs.push(
+    "-f",
+    "lavfi",
+    "-t",
+    dur.toString(),
+    "-i",
+    "anoisesrc=color=brown:sample_rate=44100:amplitude=0.15",
+  );
+
+  const inputCount = profile.chord.length + 1;
+  const noiseIdx = profile.chord.length;
+  const chordWeights = profile.chord.map(() => "1").join(" ");
+  let filter = `amix=inputs=${profile.chord.length}:weights=${chordWeights}:normalize=0[chord];`;
+  filter += `[${noiseIdx}:a]volume=0.4[noise];`;
+  filter += `[chord][noise]amix=inputs=2:weights=4 1:normalize=0[mix];`;
+  // gentle envelope: fade in 1.5s, fade out 1.5s
+  filter += `[mix]lowpass=f=${profile.lowpass},`;
+  if (profile.pulse) {
+    // tremolo to suggest rhythm
+    filter += `tremolo=f=${profile.pulse}:d=0.3,`;
+  }
+  filter += `volume=${profile.level},`;
+  filter += `afade=t=in:st=0:d=1.5,afade=t=out:st=${(dur - 1.5).toFixed(2)}:d=1.5[out]`;
+
+  const chordMaps: string[] = [];
+  for (let i = 0; i < profile.chord.length; i++) {
+    chordMaps.push(`[${i}:a]`);
+  }
+  const fullFilter =
+    chordMaps.join("") +
+    `amix=inputs=${profile.chord.length}:weights=${chordWeights}:normalize=0[chord];` +
+    `[${noiseIdx}:a]volume=0.4[noise];` +
+    `[chord][noise]amix=inputs=2:weights=4 1:normalize=0[mix];` +
+    `[mix]lowpass=f=${profile.lowpass}` +
+    (profile.pulse ? `,tremolo=f=${profile.pulse}:d=0.3` : "") +
+    `,volume=${profile.level}` +
+    `,afade=t=in:st=0:d=1.5,afade=t=out:st=${(dur - 1.5).toFixed(2)}:d=1.5[out]`;
+
+  // suppress unused 'filter' variable
+  void filter;
+  void inputCount;
+
+  await runFfmpeg([
+    ...sineInputs,
+    "-filter_complex",
+    fullFilter,
+    "-map",
+    "[out]",
+    "-ac",
+    "2",
+    "-ar",
+    "44100",
+    "-c:a",
+    "pcm_s16le",
+    outputPath,
+  ]);
+}
+
 async function buildSceneClip(
   imagePath: string,
   audioPath: string,
@@ -144,7 +272,7 @@ async function buildSceneClip(
   ]);
 }
 
-async function concatClips(
+async function concatClipsVideoOnly(
   clipPaths: string[],
   outputPath: string,
 ): Promise<void> {
@@ -182,6 +310,39 @@ async function concatClips(
   ]);
 }
 
+async function muxMusic(
+  videoPath: string,
+  musicPath: string,
+  outputPath: string,
+): Promise<void> {
+  // Mix existing voice track with music; voice ducking via sidechaincompress
+  await runFfmpeg([
+    "-i",
+    videoPath,
+    "-i",
+    musicPath,
+    "-filter_complex",
+    "[1:a]asplit=2[mus][muskey];" +
+      "[mus][0:a]sidechaincompress=threshold=0.05:ratio=8:attack=20:release=400[ducked];" +
+      "[ducked][muskey]anull[final_mus];" +
+      "[0:a][ducked]amix=inputs=2:weights=1 1:normalize=0[aout]",
+    "-map",
+    "0:v",
+    "-map",
+    "[aout]",
+    "-c:v",
+    "copy",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "192k",
+    "-movflags",
+    "+faststart",
+    "-shortest",
+    outputPath,
+  ]);
+}
+
 export interface RenderedVideo {
   videoPath: string;
   cleanup: () => Promise<void>;
@@ -189,6 +350,7 @@ export interface RenderedVideo {
 
 export async function renderVideoFromScript(
   script: VideoScript,
+  onProgress?: ProgressFn,
 ): Promise<RenderedVideo> {
   const workDir = path.join(tmpdir(), `tikbot-${randomUUID()}`);
   await mkdir(workDir, { recursive: true });
@@ -201,9 +363,24 @@ export async function renderVideoFromScript(
     }
   };
 
-  try {
-    logger.info({ count: script.scenes.length }, "Generating images and audio");
+  const progress = async (msg: string) => {
+    logger.info({ msg }, "Render progress");
+    if (onProgress) {
+      try {
+        await onProgress(msg);
+      } catch (err) {
+        logger.warn({ err }, "Progress callback failed");
+      }
+    }
+  };
 
+  try {
+    await progress(
+      `Generating ${script.scenes.length} scene visuals and voiceovers in parallel...`,
+    );
+
+    let completed = 0;
+    const total = script.scenes.length;
     const assets = await Promise.all(
       script.scenes.map(async (scene, idx) => {
         const [imageBuffer, audioBuffer] = await Promise.all([
@@ -217,11 +394,13 @@ export async function renderVideoFromScript(
         const audioDuration = await probeDuration(audioPath);
         const duration =
           Math.max(MIN_SCENE_DURATION, audioDuration) + SCENE_TAIL_PADDING;
+        completed += 1;
+        await progress(`Scene ${completed}/${total} ready (image + voice).`);
         return { imagePath, audioPath, duration, scene };
       }),
     );
 
-    logger.info("Building scene clips");
+    await progress("Cutting scenes together...");
     const clipPaths: string[] = [];
     for (let i = 0; i < assets.length; i++) {
       const a = assets[i]!;
@@ -231,8 +410,19 @@ export async function renderVideoFromScript(
       clipPaths.push(out);
     }
 
+    const stitchedPath = path.join(workDir, "stitched.mp4");
+    await concatClipsVideoOnly(clipPaths, stitchedPath);
+
+    const totalDuration = assets.reduce((sum, a) => sum + a.duration, 0);
+    await progress(
+      `Composing ${script.mood} background music (${totalDuration.toFixed(1)}s)...`,
+    );
+    const musicPath = path.join(workDir, "music.wav");
+    await generateBackgroundMusic(script.mood, totalDuration + 0.5, musicPath);
+
+    await progress("Mixing voice with music and finalizing...");
     const finalPath = path.join(workDir, "video.mp4");
-    await concatClips(clipPaths, finalPath);
+    await muxMusic(stitchedPath, musicPath, finalPath);
 
     return { videoPath: finalPath, cleanup };
   } catch (err) {
