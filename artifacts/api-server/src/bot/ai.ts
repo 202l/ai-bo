@@ -5,8 +5,10 @@ if (!geminiApiKey) {
   throw new Error("Missing GEMINI_API_KEY");
 }
 
-const GEMINI_MODEL = "gemini-2.0-flash";
+const GEMINI_MODEL = "gemini-2.0-flash-lite";
 const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${geminiApiKey}`;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export interface Scene {
   narration: string;
@@ -59,14 +61,26 @@ async function callGemini(
       ...(expectJson ? { responseMimeType: "application/json" } : {}),
     },
   };
-  const res = await fetch(GEMINI_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Gemini error ${res.status}: ${errText}`);
+  const maxAttempts = 5;
+  let lastErr = "";
+  let res: Response | null = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    res = await fetch(GEMINI_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (res.ok) break;
+    lastErr = await res.text();
+    const isRetryable = res.status === 429 || res.status >= 500;
+    if (!isRetryable || attempt === maxAttempts) {
+      throw new Error(`Gemini error ${res.status}: ${lastErr.slice(0, 200)}`);
+    }
+    const waitMs = Math.min(60_000, 2_000 * 2 ** (attempt - 1));
+    await sleep(waitMs);
+  }
+  if (!res || !res.ok) {
+    throw new Error(`Gemini error: ${lastErr.slice(0, 200)}`);
   }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const data = (await res.json()) as any;
