@@ -216,21 +216,69 @@ async function generateBackgroundMusic(
   ]);
 }
 
+type MotionPreset = { z: string; x: string; y: string };
+
+function pickMotionPreset(sceneIndex: number, totalFrames: number): MotionPreset {
+  const N = totalFrames.toString();
+  const presets: MotionPreset[] = [
+    {
+      z: `min(1.05+0.0018*on,1.45)`,
+      x: `(iw-iw/zoom)*on/${N}`,
+      y: `ih/2-(ih/zoom)/2`,
+    },
+    {
+      z: `min(1.05+0.0018*on,1.45)`,
+      x: `(iw-iw/zoom)*(1-on/${N})`,
+      y: `ih/2-(ih/zoom)/2`,
+    },
+    {
+      z: `max(1.45-0.0018*on,1.0)`,
+      x: `iw/2-(iw/zoom)/2`,
+      y: `ih/2-(ih/zoom)/2`,
+    },
+    {
+      z: `min(1.05+0.0018*on,1.45)`,
+      x: `iw/2-(iw/zoom)/2`,
+      y: `(ih-ih/zoom)*on/${N}`,
+    },
+    {
+      z: `min(1.05+0.0018*on,1.45)`,
+      x: `iw/2-(iw/zoom)/2`,
+      y: `(ih-ih/zoom)*(1-on/${N})`,
+    },
+    {
+      z: `min(1.05+0.0016*on,1.4)`,
+      x: `(iw-iw/zoom)*on/${N}`,
+      y: `(ih-ih/zoom)*on/${N}`,
+    },
+    {
+      z: `min(1.05+0.0016*on,1.4)`,
+      x: `(iw-iw/zoom)*(1-on/${N})`,
+      y: `(ih-ih/zoom)*on/${N}`,
+    },
+  ];
+  return presets[sceneIndex % presets.length]!;
+}
+
 async function buildSceneClip(
   imagePath: string,
   audioPath: string,
   caption: string,
   durationSeconds: number,
+  sceneIndex: number,
   outputPath: string,
 ): Promise<void> {
   const wrapped = wrapCaption(caption);
   const escaped = escapeDrawText(wrapped);
   const fps = 30;
   const totalFrames = Math.max(1, Math.round(durationSeconds * fps));
+  const SRC_W = VIDEO_WIDTH * 2;
+  const SRC_H = VIDEO_HEIGHT * 2;
+  const motion = pickMotionPreset(sceneIndex, totalFrames);
   const filter = [
-    `scale=${VIDEO_WIDTH}:${VIDEO_HEIGHT}:force_original_aspect_ratio=increase`,
-    `crop=${VIDEO_WIDTH}:${VIDEO_HEIGHT}`,
-    `zoompan=z='min(zoom+0.0012,1.18)':d=${totalFrames}:s=${VIDEO_WIDTH}x${VIDEO_HEIGHT}:fps=${fps}`,
+    `scale=${SRC_W}:${SRC_H}:force_original_aspect_ratio=increase`,
+    `crop=${SRC_W}:${SRC_H}`,
+    `zoompan=z='${motion.z}':x='${motion.x}':y='${motion.y}':d=${totalFrames}:s=${VIDEO_WIDTH}x${VIDEO_HEIGHT}:fps=${fps}`,
     `drawbox=x=0:y=ih*0.74:w=iw:h=ih*0.18:color=black@0.55:t=fill`,
     `drawtext=text='${escaped}':fontcolor=white:fontsize=64:line_spacing=12:box=0:x=(w-text_w)/2:y=h*0.76:shadowcolor=black:shadowx=2:shadowy=2`,
     `format=yuv420p`,
@@ -405,7 +453,7 @@ export async function renderVideoFromScript(
       const a = assets[i]!;
       const out = path.join(workDir, `clip-${i}.mp4`);
       const caption = i === 0 && script.hook ? script.hook : a.scene.caption;
-      await buildSceneClip(a.imagePath, a.audioPath, caption, a.duration, out);
+      await buildSceneClip(a.imagePath, a.audioPath, caption, a.duration, i, out);
       clipPaths.push(out);
     }
 
