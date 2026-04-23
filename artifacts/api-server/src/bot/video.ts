@@ -322,10 +322,9 @@ async function muxMusic(
     "-i",
     musicPath,
     "-filter_complex",
-    "[1:a]asplit=2[mus][muskey];" +
-      "[mus][0:a]sidechaincompress=threshold=0.05:ratio=8:attack=20:release=400[ducked];" +
-      "[ducked][muskey]anull[final_mus];" +
-      "[0:a][ducked]amix=inputs=2:weights=1 1:normalize=0[aout]",
+    "[0:a]asplit=2[voice1][voice2];" +
+      "[1:a][voice1]sidechaincompress=threshold=0.05:ratio=8:attack=20:release=400[ducked];" +
+      "[voice2][ducked]amix=inputs=2:weights=1 1:normalize=0[aout]",
     "-map",
     "0:v",
     "-map",
