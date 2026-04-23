@@ -10,12 +10,15 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^0.30.1",
     "@workspace/api-zod": "workspace:*",
     "@workspace/db": "workspace:*",
     "cookie-parser": "^1.4.7",
     "cors": "^2",
+    "discord.js": "^14.26.3",
     "drizzle-orm": "catalog:",
     "express": "^5",
+    "openai": "^4.104.0",
     "pino": "^9",
     "pino-http": "^10"
   },
