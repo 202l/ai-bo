@@ -11,8 +11,12 @@ import {
 } from "discord.js";
 import { readFile } from "node:fs/promises";
 import { logger } from "../lib/logger";
-import { generateStory, generateVideoScript } from "./ai";
-import { renderVideoFromScript } from "./video";
+import {
+  generateMorningShowScript,
+  generateStory,
+  generateVideoScript,
+} from "./ai";
+import { renderMorningShow, renderVideoFromScript } from "./video";
 
 const TOKEN = process.env["DISCORD_BOT_TOKEN"];
 
@@ -36,6 +40,11 @@ const commands = [
         .setDescription("What should the story be about?")
         .setRequired(true)
         .setMaxLength(300),
+    ),
+  new SlashCommandBuilder()
+    .setName("morningshow")
+    .setDescription(
+      "Generate a Brooke & Jubal style morning-radio video over Minecraft parkour",
     ),
   new SlashCommandBuilder()
     .setName("ping")
@@ -147,6 +156,104 @@ async function handleVideo(
   }
 }
 
+async function handleMorningShow(
+  interaction: ChatInputCommandInteraction,
+): Promise<void> {
+  await interaction.deferReply();
+  const startedAt = Date.now();
+  const status: { stage: string; details: string[] } = {
+    stage: "Picking a juicy morning-show topic",
+    details: [],
+  };
+  let lastUpdate = 0;
+  let updateInFlight: Promise<unknown> | null = null;
+
+  const renderStatus = (): string => {
+    const elapsed = Math.round((Date.now() - startedAt) / 1000);
+    const detailLines = status.details
+      .slice(-4)
+      .map((d) => `• ${d}`)
+      .join("\n");
+    return (
+      `Cooking up a Brooke & Jubal style morning-show — ${elapsed}s elapsed\n` +
+      `**${status.stage}**` +
+      (detailLines ? `\n${detailLines}` : "")
+    );
+  };
+
+  const flushUpdate = async (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastUpdate < 1500) return;
+    if (updateInFlight) return;
+    lastUpdate = now;
+    updateInFlight = interaction
+      .editReply(renderStatus())
+      .catch((err) => logger.warn({ err }, "Failed to edit reply"))
+      .finally(() => {
+        updateInFlight = null;
+      });
+    await updateInFlight;
+  };
+  const setStage = async (stage: string) => {
+    status.stage = stage;
+    status.details = [];
+    await flushUpdate(true);
+  };
+  const addDetail = async (detail: string) => {
+    status.details.push(detail);
+    await flushUpdate(false);
+  };
+
+  await flushUpdate(true);
+
+  let cleanup: (() => Promise<void>) | undefined;
+  try {
+    const script = await generateMorningShowScript();
+    await setStage(`Topic: "${script.title}"`);
+
+    const rendered = await renderMorningShow(script, async (msg) => {
+      const lower = msg.toLowerCase();
+      if (
+        lower.startsWith("generating") ||
+        lower.startsWith("voicing") ||
+        lower.startsWith("cutting")
+      ) {
+        await setStage(msg);
+      } else {
+        await addDetail(msg);
+      }
+    });
+    cleanup = rendered.cleanup;
+    await setStage("Uploading to Discord...");
+
+    const buffer = await readFile(rendered.videoPath);
+    const filename = `${script.title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 40) || "morningshow"}.mp4`;
+    const file = new AttachmentBuilder(buffer, { name: filename });
+
+    const captionLine = script.socialCaption
+      ? `\n\n${script.socialCaption}`
+      : "";
+
+    await interaction.editReply({
+      content: `**${script.title}**\n${script.topic}${captionLine}`,
+      files: [file],
+    });
+  } catch (err) {
+    logger.error({ err }, "Failed to generate morning show");
+    const message =
+      err instanceof Error ? err.message : "Unknown error generating video";
+    await interaction.editReply(
+      `Sorry, I could not generate the morning show. (${message.slice(0, 300)})`,
+    );
+  } finally {
+    if (cleanup) await cleanup();
+  }
+}
+
 async function handleStory(
   interaction: ChatInputCommandInteraction,
 ): Promise<void> {
@@ -200,6 +307,8 @@ export async function startDiscordBot(): Promise<void> {
       if (interaction.commandName === "video") await handleVideo(interaction);
       else if (interaction.commandName === "story")
         await handleStory(interaction);
+      else if (interaction.commandName === "morningshow")
+        await handleMorningShow(interaction);
       else if (interaction.commandName === "ping") {
         await interaction.reply({
           content: "Pong! Bot is alive.",

@@ -5,9 +5,11 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { logger } from "../lib/logger";
 import {
+  generateMinecraftBackgroundImage,
   generateNarrationAudio,
   generateSceneImage,
   type Mood,
+  type MorningShowScript,
   type VideoScript,
 } from "./ai";
 
@@ -435,7 +437,7 @@ export async function renderVideoFromScript(
           generateNarrationAudio(scene.narration),
         ]);
         const imagePath = path.join(workDir, `scene-${idx}.png`);
-        const audioPath = path.join(workDir, `scene-${idx}.wav`);
+        const audioPath = path.join(workDir, `scene-${idx}.mp3`);
         await writeFile(imagePath, imageBuffer);
         await writeFile(audioPath, audioBuffer);
         const audioDuration = await probeDuration(audioPath);
@@ -470,6 +472,165 @@ export async function renderVideoFromScript(
     await progress("Mixing voice with music and finalizing...");
     const finalPath = path.join(workDir, "video.mp4");
     await muxMusic(stitchedPath, musicPath, finalPath);
+
+    return { videoPath: finalPath, cleanup };
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
+}
+
+async function buildMorningShowClip(
+  imagePath: string,
+  audioPath: string,
+  speakerLabel: string,
+  lineText: string,
+  durationSeconds: number,
+  sceneIndex: number,
+  outputPath: string,
+): Promise<void> {
+  const wrappedLine = wrapCaption(lineText, 26);
+  const escapedLine = escapeDrawText(wrappedLine);
+  const escapedSpeaker = escapeDrawText(speakerLabel.toUpperCase());
+  const speakerColor =
+    speakerLabel.toLowerCase() === "brooke" ? "0xff7eb3" : "0x7ec8ff";
+  const fps = 30;
+  const totalFrames = Math.max(1, Math.round(durationSeconds * fps));
+  const SRC_W = VIDEO_WIDTH * 2;
+  const SRC_H = VIDEO_HEIGHT * 2;
+  const motion = pickMotionPreset(sceneIndex, totalFrames);
+  const filter = [
+    `scale=${SRC_W}:${SRC_H}:force_original_aspect_ratio=increase`,
+    `crop=${SRC_W}:${SRC_H}`,
+    `zoompan=z='${motion.z}':x='${motion.x}':y='${motion.y}':d=${totalFrames}:s=${VIDEO_WIDTH}x${VIDEO_HEIGHT}:fps=${fps}`,
+    // dim overlay so subtitles pop
+    `drawbox=x=0:y=ih*0.55:w=iw:h=ih*0.42:color=black@0.55:t=fill`,
+    // speaker name pill
+    `drawbox=x=(w-520)/2:y=h*0.58:w=520:h=80:color=${speakerColor}@0.85:t=fill`,
+    `drawtext=text='${escapedSpeaker}':fontcolor=white:fontsize=52:x=(w-text_w)/2:y=h*0.58+14:shadowcolor=black:shadowx=2:shadowy=2`,
+    // dialogue line
+    `drawtext=text='${escapedLine}':fontcolor=white:fontsize=60:line_spacing=14:x=(w-text_w)/2:y=h*0.70:shadowcolor=black:shadowx=2:shadowy=2`,
+    `format=yuv420p`,
+  ].join(",");
+
+  await runFfmpeg([
+    "-loop",
+    "1",
+    "-t",
+    durationSeconds.toString(),
+    "-i",
+    imagePath,
+    "-i",
+    audioPath,
+    "-vf",
+    filter,
+    "-r",
+    fps.toString(),
+    "-c:v",
+    "libx264",
+    "-preset",
+    "veryfast",
+    "-pix_fmt",
+    "yuv420p",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "192k",
+    "-ar",
+    "44100",
+    "-ac",
+    "2",
+    "-shortest",
+    "-t",
+    durationSeconds.toString(),
+    "-movflags",
+    "+faststart",
+    outputPath,
+  ]);
+}
+
+export async function renderMorningShow(
+  script: MorningShowScript,
+  onProgress?: ProgressFn,
+): Promise<RenderedVideo> {
+  const workDir = path.join(tmpdir(), `morningshow-${randomUUID()}`);
+  await mkdir(workDir, { recursive: true });
+
+  const cleanup = async () => {
+    try {
+      await rm(workDir, { recursive: true, force: true });
+    } catch (err) {
+      logger.warn({ err, workDir }, "Failed to cleanup work dir");
+    }
+  };
+
+  const progress = async (msg: string) => {
+    logger.info({ msg }, "Morning show progress");
+    if (onProgress) {
+      try {
+        await onProgress(msg);
+      } catch (err) {
+        logger.warn({ err }, "Progress callback failed");
+      }
+    }
+  };
+
+  try {
+    await progress("Generating Minecraft parkour backgrounds...");
+    const NUM_BG = 3;
+    const bgBuffers = await Promise.all(
+      Array.from({ length: NUM_BG }, () => generateMinecraftBackgroundImage()),
+    );
+    const bgPaths: string[] = [];
+    for (let i = 0; i < bgBuffers.length; i++) {
+      const p = path.join(workDir, `bg-${i}.png`);
+      await writeFile(p, bgBuffers[i]!);
+      bgPaths.push(p);
+    }
+
+    await progress(
+      `Voicing ${script.lines.length} dialogue lines (Brooke + Jubal)...`,
+    );
+    let voicedCount = 0;
+    const lineAssets = await Promise.all(
+      script.lines.map(async (line, idx) => {
+        const audioBuffer = await generateNarrationAudio(
+          line.text,
+          line.speaker,
+        );
+        const audioPath = path.join(workDir, `line-${idx}.mp3`);
+        await writeFile(audioPath, audioBuffer);
+        const audioDuration = await probeDuration(audioPath);
+        const duration =
+          Math.max(MIN_SCENE_DURATION, audioDuration) + SCENE_TAIL_PADDING;
+        voicedCount += 1;
+        await progress(
+          `Voiced ${voicedCount}/${script.lines.length} lines.`,
+        );
+        return { audioPath, duration, line };
+      }),
+    );
+
+    await progress("Cutting morning show together...");
+    const clipPaths: string[] = [];
+    for (let i = 0; i < lineAssets.length; i++) {
+      const a = lineAssets[i]!;
+      const bg = bgPaths[i % bgPaths.length]!;
+      const out = path.join(workDir, `clip-${i}.mp4`);
+      await buildMorningShowClip(
+        bg,
+        a.audioPath,
+        a.line.speaker,
+        a.line.text,
+        a.duration,
+        i,
+        out,
+      );
+      clipPaths.push(out);
+    }
+
+    const finalPath = path.join(workDir, "morningshow.mp4");
+    await concatClipsVideoOnly(clipPaths, finalPath);
 
     return { videoPath: finalPath, cleanup };
   } catch (err) {
