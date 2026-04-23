@@ -5,13 +5,18 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { logger } from "../lib/logger";
 import {
-  generateMinecraftBackgroundImage,
   generateNarrationAudio,
   generateSceneImage,
   type Mood,
   type MorningShowScript,
   type VideoScript,
 } from "./ai";
+
+const MORNING_SHOW_BG_PATH = path.resolve(
+  process.cwd(),
+  ".cache",
+  "morningshow-bg.mp4",
+);
 
 const VIDEO_WIDTH = 1080;
 const VIDEO_HEIGHT = 1920;
@@ -480,13 +485,13 @@ export async function renderVideoFromScript(
   }
 }
 
-async function buildMorningShowClip(
-  imagePath: string,
+async function buildMorningShowClipFromVideo(
+  bgVideoPath: string,
+  bgStartSeconds: number,
   audioPath: string,
   speakerLabel: string,
   lineText: string,
   durationSeconds: number,
-  sceneIndex: number,
   outputPath: string,
 ): Promise<void> {
   const wrappedLine = wrapCaption(lineText, 26);
@@ -495,31 +500,26 @@ async function buildMorningShowClip(
   const speakerColor =
     speakerLabel.toLowerCase() === "brooke" ? "0xff7eb3" : "0x7ec8ff";
   const fps = 30;
-  const totalFrames = Math.max(1, Math.round(durationSeconds * fps));
-  const SRC_W = VIDEO_WIDTH * 2;
-  const SRC_H = VIDEO_HEIGHT * 2;
-  const motion = pickMotionPreset(sceneIndex, totalFrames);
   const filter = [
-    `scale=${SRC_W}:${SRC_H}:force_original_aspect_ratio=increase`,
-    `crop=${SRC_W}:${SRC_H}`,
-    `zoompan=z='${motion.z}':x='${motion.x}':y='${motion.y}':d=${totalFrames}:s=${VIDEO_WIDTH}x${VIDEO_HEIGHT}:fps=${fps}`,
+    `scale=${VIDEO_WIDTH}:${VIDEO_HEIGHT}:force_original_aspect_ratio=increase`,
+    `crop=${VIDEO_WIDTH}:${VIDEO_HEIGHT}`,
     // dim overlay so subtitles pop
     `drawbox=x=0:y=ih*0.55:w=iw:h=ih*0.42:color=black@0.55:t=fill`,
     // speaker name pill
     `drawbox=x=(w-520)/2:y=h*0.58:w=520:h=80:color=${speakerColor}@0.85:t=fill`,
     `drawtext=text='${escapedSpeaker}':fontcolor=white:fontsize=52:x=(w-text_w)/2:y=h*0.58+14:shadowcolor=black:shadowx=2:shadowy=2`,
     // dialogue line
-    `drawtext=text='${escapedLine}':fontcolor=white:fontsize=60:line_spacing=14:x=(w-text_w)/2:y=h*0.70:shadowcolor=black:shadowx=2:shadowy=2`,
+    `drawtext=text='${escapedLine}':fontcolor=white:fontsize=60:line_spacing=14:x=(w-text_w)/2:y=h*0.72:shadowcolor=black:shadowx=2:shadowy=2`,
     `format=yuv420p`,
   ].join(",");
 
   await runFfmpeg([
-    "-loop",
-    "1",
+    "-ss",
+    bgStartSeconds.toFixed(2),
     "-t",
     durationSeconds.toString(),
     "-i",
-    imagePath,
+    bgVideoPath,
     "-i",
     audioPath,
     "-vf",
@@ -540,6 +540,10 @@ async function buildMorningShowClip(
     "44100",
     "-ac",
     "2",
+    "-map",
+    "0:v:0",
+    "-map",
+    "1:a:0",
     "-shortest",
     "-t",
     durationSeconds.toString(),
@@ -576,16 +580,14 @@ export async function renderMorningShow(
   };
 
   try {
-    await progress("Generating Minecraft parkour backgrounds...");
-    const NUM_BG = 3;
-    const bgBuffers = await Promise.all(
-      Array.from({ length: NUM_BG }, () => generateMinecraftBackgroundImage()),
-    );
-    const bgPaths: string[] = [];
-    for (let i = 0; i < bgBuffers.length; i++) {
-      const p = path.join(workDir, `bg-${i}.png`);
-      await writeFile(p, bgBuffers[i]!);
-      bgPaths.push(p);
+    await progress("Loading Minecraft parkour background...");
+    let bgDuration: number;
+    try {
+      bgDuration = await probeDuration(MORNING_SHOW_BG_PATH);
+    } catch {
+      throw new Error(
+        `Background video not found at ${MORNING_SHOW_BG_PATH}. Run the download step first.`,
+      );
     }
 
     await progress(
@@ -611,19 +613,20 @@ export async function renderMorningShow(
       }),
     );
 
-    await progress("Cutting morning show together...");
+    await progress("Cutting morning show over Minecraft parkour...");
     const clipPaths: string[] = [];
     for (let i = 0; i < lineAssets.length; i++) {
       const a = lineAssets[i]!;
-      const bg = bgPaths[i % bgPaths.length]!;
       const out = path.join(workDir, `clip-${i}.mp4`);
-      await buildMorningShowClip(
-        bg,
+      const startMax = Math.max(0, bgDuration - a.duration - 1);
+      const startSec = startMax > 0 ? Math.random() * startMax : 0;
+      await buildMorningShowClipFromVideo(
+        MORNING_SHOW_BG_PATH,
+        startSec,
         a.audioPath,
         a.line.speaker,
         a.line.text,
         a.duration,
-        i,
         out,
       );
       clipPaths.push(out);
